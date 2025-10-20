@@ -9,8 +9,6 @@
 ;; Constants and Error Codes ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-(define-constant CONTRACT_ADMIN tx-sender)
-
 ;; Error Codes
 (define-constant ERR_UNAUTHORIZED u400)
 (define-constant ERR_ASSET_NOT_FOUND u401)
@@ -22,6 +20,7 @@
 (define-constant ERR_DEPOSIT_ALREADY_PAID u407)
 (define-constant ERR_LEASE_ALREADY_ACTIVE u408)
 (define-constant ERR_INVALID_LEASE_TERMS u409)
+(define-constant ERR_TRANSFER_FAILED u410)
 
 ;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Data Storage       ;;
@@ -51,9 +50,14 @@
 ;; Private Helper Functions        ;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
+;; Check if a user is the owner of an asset
+;; Returns true if owner, false otherwise
 (define-private (is-asset-owner (asset-id uint) (user principal))
-  (let ((asset (unwrap! (map-get? assets asset-id) (err ERR_ASSET_NOT_FOUND))))
-    (is-eq (get owner asset) user)
+  (let ((asset (map-get? assets asset-id)))
+    (match asset
+      asset-data (is-eq (get owner asset-data) user)
+      false
+    )
   )
 )
 
@@ -105,7 +109,7 @@
     ;; Create the lease record
     (map-set leases asset-id {
       lessee: tx-sender,
-      lease-start-burn-height: u0, ;; Will be set when activated
+      lease-start-burn-height: u0,
       lease-end-burn-height: (+ burn-block-height lease-duration-blocks),
       is-deposit-paid: false,
       is-active: false,
@@ -124,7 +128,7 @@
     (asserts! (not (get is-deposit-paid lease)) (err ERR_DEPOSIT_ALREADY_PAID))
 
     (let ((deposit-amount (get security-deposit-stx asset)))
-      (stx-transfer? deposit-amount tx-sender (as-contract tx-sender))
+      (unwrap! (stx-transfer? deposit-amount tx-sender (as-contract tx-sender)) (err ERR_TRANSFER_FAILED))
       (map-set leases asset-id (merge lease { is-deposit-paid: true }))
       (ok true)
     )
@@ -136,7 +140,7 @@
 ;; @param asset-id: The ID of the asset whose lease is starting.
 (define-public (activate-lease (asset-id uint))
   (let ((lease (unwrap! (map-get? leases asset-id) (err ERR_LEASE_NOT_FOUND))))
-    (asserts! (try! (is-asset-owner asset-id tx-sender)) (err ERR_UNAUTHORIZED))
+    (asserts! (is-asset-owner asset-id tx-sender) (err ERR_UNAUTHORIZED))
     (asserts! (get is-deposit-paid lease) (err ERR_INSUFFICIENT_DEPOSIT))
     (asserts! (not (get is-active lease)) (err ERR_LEASE_ALREADY_ACTIVE))
 
@@ -154,11 +158,11 @@
 (define-public (conclude-lease-and-return-deposit (asset-id uint))
   (let ((asset (unwrap! (map-get? assets asset-id) (err ERR_ASSET_NOT_FOUND)))
         (lease (unwrap! (map-get? leases asset-id) (err ERR_LEASE_NOT_FOUND))))
-    (asserts! (is-eq tx-sender (get owner asset)) (err ERR_UNAUTHORIZED))
+    (asserts! (is-asset-owner asset-id tx-sender) (err ERR_UNAUTHORIZED))
     (asserts! (get is-active lease) (err ERR_LEASE_NOT_ACTIVE))
 
     ;; Return the security deposit from the contract to the lessee
-    (as-contract (stx-transfer? (get security-deposit-stx asset) (as-contract tx-sender) (get lessee lease)))
+    (unwrap! (as-contract (stx-transfer? (get security-deposit-stx asset) (as-contract tx-sender) (get lessee lease))) (err ERR_TRANSFER_FAILED))
 
     ;; Update lease status
     (map-set leases asset-id (merge lease { is-active: false, is-concluded: true }))
